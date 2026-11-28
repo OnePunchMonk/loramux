@@ -270,11 +270,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--vae-ms", type=float, default=100.0)
     ap.add_argument("--encode-ms", type=float, default=10.0)
     ap.add_argument("--transfer-ms", type=float, default=0.0)
-    ap.add_argument("--swap-ms", type=float, default=300.0)
+    ap.add_argument("--swap-ms", type=float, default=0.0, help="measured switch cost; default 0 is conservative sensitivity only")
     ap.add_argument("--adapter-bytes", type=int, default=150_000_000)
     ap.add_argument("--h2d-gbps", type=float, default=25.0)
     ap.add_argument("--out", default="results/sim")
     a = ap.parse_args(argv)
+    profile_env, profile_rows = read_csv(a.profile)
+    if not profile_rows or any(r.get("timer", profile_env.get("timer")) != "cuda" for r in profile_rows):
+        raise ValueError("performance replay requires CUDA step profiles; CPU tables are smoke tests only")
     table = StepTable.from_csv(a.profile, model=a.model, resolution=a.resolution, mode=a.mode, targets=a.targets,
                                rows_per_req=2 if a.cfg else 1)
     summary, timelines = sweep(table, policies=tuple(a.policies.split(",")),
@@ -282,7 +285,7 @@ def main(argv: list[str] | None = None) -> int:
                                steps=a.steps, max_bs=a.max_bs, seed=a.seed, slots=a.slots, text_ms=a.text_ms,
                                vae_ms=a.vae_ms, encode_ms=a.encode_ms, transfer_ms=a.transfer_ms, swap_ms=a.swap_ms,
                                adapter_bytes=a.adapter_bytes, h2d_gbps=a.h2d_gbps)
-    env = collect_env()
+    env = {**collect_env(), "trace_source": "synthetic", "profile_timer": "cuda", "swap_ms": a.swap_ms}
     write_csv(f"{a.out}_summary.csv", summary, env)
     write_csv(f"{a.out}_timelines.csv", timelines, env)
     return 0

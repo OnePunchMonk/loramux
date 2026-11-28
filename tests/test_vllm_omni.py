@@ -173,3 +173,17 @@ def test_tensor_parallel_linear_is_rejected():
     model.attn.to_out.output_size_per_partition = D // 2
     with pytest.raises(NotImplementedError):
         MixedLoRA(model, AdapterPool({}, slots=1, r_max=16, device="cpu", dtype=torch.float32), [r"to_out"])
+
+
+def test_per_request_2d_projection_matches_merged_reference():
+    files = {"a": _peft(1), "b": _peft(2)}
+    model, ref, _, mux = _setup(files)
+    for i, name in enumerate(files):
+        mux.note_request(name, SimpleNamespace(lora_int_id=i + 1, lora_path=name), scale=.5)
+    x = torch.randn(2, D)  # one token per request, as timestep/modulation projections use
+    with mux.batch(list(files)):
+        actual = model(x)
+    expected = torch.cat([_dense(ref, *files[name], .5)(x[i:i+1]) for i, name in enumerate(files)])
+    torch.testing.assert_close(actual, expected, atol=BF16_ATOL, rtol=.02)
+    for name in files:
+        mux.forget(name)

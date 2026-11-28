@@ -230,3 +230,23 @@ def test_serve_restores_keyed_weights():
     serve(model, pool, _trace(6), policy="keyed", max_bs=4, clock=VirtualClock(), cost=CostModel(swap_s=0.2))
     for n, p in model.module.state_dict().items():
         assert torch.equal(p, w0[n]), n
+
+
+@pytest.mark.parametrize("failure", ["encode_text", "denoise"])
+def test_failed_run_releases_pins_and_pool_can_be_reused(failure, monkeypatch):
+    model, pool = _setup("mixed", slots=2)
+    # This reference belongs to another caller and must survive our cleanup.
+    pool.ensure_resident("a")
+    pool.acquire("a")
+    method = getattr(model, failure)
+    def fail(*args, **kwargs):
+        raise ValueError("injected failure")
+    monkeypatch.setattr(model, failure, fail)
+    loop = _loop("mixed", model, pool)
+    with pytest.raises(ValueError, match="injected failure"):
+        loop.run(_trace(4, gap=0.0))
+    assert sum(pool.refs.values()) == 1
+    pool.release("a")
+    monkeypatch.setattr(model, failure, method)
+    assert len(loop.run(_trace(6)).log) == 6
+    assert all(n == 0 for n in pool.refs.values())

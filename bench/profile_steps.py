@@ -82,7 +82,7 @@ def profile_target(target: StepTarget, *, resolution: int = 0, batch_sizes=BATCH
     import time
     _need_warmup(modes, warmup)
     seed_all(seed)
-    timer = timer_kind()
+    timer = "cuda" if str(target.device).startswith("cuda") else "cpu"
     rows: list[dict] = []
     sync = torch.cuda.synchronize if torch.cuda.is_available() else (lambda: None)
 
@@ -98,18 +98,20 @@ def profile_target(target: StepTarget, *, resolution: int = 0, batch_sizes=BATCH
         row = {"model": target.name, "resolution": resolution, "bs": bs, "rows_per_req": rows_per_req, "kind": kind,
                "k": k, "targets": targets, "rank": 0 if kind == "base" else rank, "mode": mode,
                "median_ms": s["median"], "p90_ms": s["p90"], "mean_ms": s["mean"], "n": s["n"], "timer": timer,
-               "compile_scope": scope, "first_call_s": round(compile_s, 3), "n_patched": n_patched}
+               "compile_scope": scope, "first_call_s": round(compile_s, 3), "n_patched": n_patched,
+               "peak_allocated_bytes": torch.cuda.max_memory_allocated() if str(target.device).startswith("cuda") else None}
         rows.append(row)
         if on_row:
             on_row(row)
 
     def run(fn) -> tuple[list[float], float]:
+        if str(target.device).startswith("cuda"):
+            torch.cuda.reset_peak_memory_stats()
         c = first_call(fn)
         return interleave({"x": fn}, rounds=rounds, warmup=warmup, iters=iters)["x"], c
 
     order = [m for m in ("eager", "compile") if m in modes] + [m for m in modes if m not in ("eager", "compile")]
     with torch.no_grad():
-        inputs = {bs: target.make_inputs(bs, rows_per_req) for bs in batch_sizes}
         n_ad = max([1] + [k for k in k_values if k <= max(batch_sizes)])
         # Find the linears to patch once, in eager mode, before anything is compiled (token_linears uses forward
         # hooks; regionally compiled blocks do not run hooks added later, so it would find only the linears
@@ -123,15 +125,19 @@ def profile_target(target: StepTarget, *, resolution: int = 0, batch_sizes=BATCH
             else:
                 raise ValueError(f"profile_steps supports modes eager and compile, got {mode!r}")
             for bs in batch_sizes:  # base first: the model must be unpatched
-                t, c = run(lambda bs=bs: fwd(**inputs[bs]))
+                inputs = target.make_inputs(bs, rows_per_req)
+                t, c = run(lambda: fwd(**inputs))
                 emit(bs, "base", 0, "base", mode, t, c, scope)
+                del inputs
             for aset in adapter_sets:
                 h = LoRAHarness(target, targets=aset, n_adapters=n_ad, rank=rank, seed=seed, shapes=patch_sets[aset])
                 try:
                     for bs in batch_sizes:
+                        inputs = target.make_inputs(bs, rows_per_req)
                         for k in (1, *[k for k in k_values if k <= bs]):
-                            t, c = run(h.step_fn(inputs[bs], bs, k, rows_per_req, forward=fwd))
+                            t, c = run(h.step_fn(inputs, bs, k, rows_per_req, forward=fwd))
                             emit(bs, "uniform" if k == 1 else "mixed", k, aset, mode, t, c, scope, h.n_patched)
+                        del inputs
                 finally:
                     h.close()
     return rows

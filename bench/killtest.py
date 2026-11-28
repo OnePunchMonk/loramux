@@ -5,7 +5,7 @@
 
 `run` executes the stages below in order (each is an existing bench CLI), logs each stage's outcome to
 `<results>/runlog.csv`, and checks the spend caps once, before the first GPU stage, against the summed estimates.
-A failed stage does not stop the others; `evaluate` marks whatever is missing as not measured.
+A failed stage stops the run; completed stage logs are persisted immediately. Missing evidence stays unmeasured.
 
 Verdict (HANDOFF §5): GO = K1, K2 and K3 pass; GREY = K1 and K2 pass, K3 fails; NO-GO = K1 or K2 fails;
 INCOMPLETE = a deciding bar was not measured. Bars come from `bench.bars` and are never edited here.
@@ -80,9 +80,10 @@ def measured_swap_ms(results: Path) -> float | None:
     p = results / "swap.csv"
     if not p.exists():
         return None
-    vals = [float(r["median_ms"]) for r in read_csv(p)[1] if r.get("metric") == "swap_cost_ms"
+    vals = [float(r["median_ms"]) for r in _rows(p) if r.get("metric") == "swap_cost_ms"
+            and r.get("pattern") == "alternate" and r.get("timer") == "cuda"
             and r.get("median_ms") not in (None, "")]
-    return vals[0] if vals else None
+    return max(0.0, vals[0]) if vals and math.isfinite(vals[0]) else None
 
 
 def run(c: Config, only: set[str] | None = None, dry_run: bool = False, spend_path: str = "SPEND.md") -> list[dict]:
@@ -91,7 +92,10 @@ def run(c: Config, only: set[str] | None = None, dry_run: bool = False, spend_pa
     gpu_min = sum(s.gpu_minutes for s in todo)
     if gpu_min:
         check_caps(spend_path, new_est=estimate("H100", gpu_min, H100_USD_PER_HOUR))
+    history = read_csv(c.results / "runlog.csv")[1] if (c.results / "runlog.csv").exists() else []
     log = []
+    if only is not None and (unknown := only - {s.name for s in stages(c)}):
+        raise ValueError(f"unknown stages: {sorted(unknown)}")
     for s in todo:
         args = list(s.args)
         if s.name.startswith("k3_") and (sw := measured_swap_ms(c.results)) is not None:
@@ -101,19 +105,25 @@ def run(c: Config, only: set[str] | None = None, dry_run: bool = False, spend_pa
         rc = 0 if dry_run else subprocess.run(cmd, check=False).returncode
         log.append({"stage": s.name, "returncode": rc, "seconds": round(time.time() - t0, 1),
                     "est_gpu_minutes": s.gpu_minutes, "cmd": " ".join(cmd)})
-    write_csv(c.results / "runlog.csv", log, collect_env())
+        write_csv(c.results / "runlog.csv", history + log, collect_env())
+        if rc:
+            break
     return log
 
 
 # ---------------------------------------------------------------- evaluation
 
 def _rows(path: Path) -> list[dict]:
-    return read_csv(path)[1] if path.exists() else []
+    if not path.exists():
+        return []
+    env, rows = read_csv(path)
+    return [{**env, **row} for row in rows]
 
 
 def k2a_value(rows: list[dict]) -> tuple[float | None, dict]:
     """loramux (B4) overhead / vLLM-Omni-pattern (B2) overhead at 4096 tokens."""
-    at = {r["baseline"]: r for r in rows if r.get("status") == "ok" and int(r.get("tokens_requested") or 0) == K2A_TOKENS}
+    at = {r["baseline"]: r for r in rows if r.get("status") == "ok" and str(r.get("device", "")).startswith("cuda")
+          and r.get("timer") == "cuda" and int(r.get("tokens_requested") or 0) == K2A_TOKENS}
     b4, b2 = (at.get(b, {}).get("overhead_pct") for b in ("B4", "B2"))
     if b4 is None or b2 is None:
         return None, at
@@ -136,7 +146,7 @@ def _k2b_workload(r: dict) -> bool:
 def k2b_values(results: Path) -> tuple[dict[str, float | None], list[dict]]:
     """Worst compiled overhead over every measured model, per adapter set (each model must meet the bar)."""
     per_model = [dict(r, file=p.name) for p in sorted(results.glob("k2b_*.csv")) for r in _rows(p)
-                 if r.get("mode") == "compile" and r.get("adapters") in ("attn", "all") and _k2b_workload(r)]
+                 if r.get("timer") == "cuda" and r.get("mode") == "compile" and r.get("adapters") in ("attn", "all") and _k2b_workload(r)]
     worst = {}
     for aset, bar in (("attn", "K2b_attn"), ("all", "K2b_all")):
         xs = [float(r["overhead_pct"]) for r in per_model if r["adapters"] == aset]
@@ -149,8 +159,10 @@ def k3_regimes(results: Path) -> list[dict]:
     (at every rho in K3_RHOS: throughput >= 1.5x or P99 <= 0.5x)."""
     thr_bar, p99_bar = BARS["K3_throughput"], BARS["K3_p99"]
     out = []
+    swap = measured_swap_ms(results)
     for p in sorted(results.glob("sim_*_summary.csv")):
-        by = {(float(r["rho"]), r["policy"]): r for r in _rows(p)}
+        by = {(float(r["rho"]), r["policy"]): r for r in _rows(p) if r.get("profile_timer") == "cuda"
+              and swap is not None and abs(float(r.get("swap_ms", -1)) - swap) <= 0.001}
         per_rho = []
         for rho in K3_RHOS:
             p1, p2 = by.get((rho, "P1")), by.get((rho, "P2"))
@@ -196,11 +208,19 @@ def evaluate(results: Path, dim: int = 3072, spend_path: str = "SPEND.md") -> di
     k2b, k2b_rows = k2b_values(results)
     k2 = check_group(K2, {"K2a": k2a, **k2b})
     regimes = k3_regimes(results)
-    k3 = _any_regime(r["passed"] for r in regimes)
+    exploratory_k3 = _any_regime(r["passed"] for r in regimes)
+    # Simulation is a screening tool, not evidence of real engine serving gains.
+    # A measured switch cost is required even for a simulation-qualified verdict.
+    k3 = exploratory_k3 if measured_swap_ms(results) is not None else None
+    latest = {r["stage"]: r for r in _rows(results / "runlog.csv")}
+    failed_stages = [name for name, r in latest.items() if int(r["returncode"]) != 0]
     spend = spent(read_rows(spend_path), "1")
-    return {"verdict": verdict(k1.passed, k2.passed, k3), "k1": k1, "k2": k2, "k2a_rows": k2a_rows,
+    return {"verdict": "INCOMPLETE" if failed_stages else verdict(k1.passed, k2.passed, k3),
+            "failed_stages": failed_stages, "k1": k1, "k2": k2, "k2a_rows": k2a_rows,
             "k2b_rows": k2b_rows, "k3": k3, "k3_regimes": regimes, "roofline": roofline(list(k2a_rows.values()), dim),
-            "swap_ms": measured_swap_ms(results), "spend_usd": spend}
+            "swap_ms": measured_swap_ms(results), "spend_usd": spend,
+            "evidence_scope": "exploratory simulation; real engine E2E validation required",
+            "exploratory_k3": exploratory_k3}
 
 
 def _fmt(x) -> str:
@@ -209,10 +229,12 @@ def _fmt(x) -> str:
 
 def render(ev: dict) -> str:
     tag = {True: "PASS", False: "FAIL", None: "N/A"}
-    reason = {"GO": "K1, K2 and K3 pass.", "GREY": "K1 and K2 pass; K3 (system value) fails. Upstream the kernel only.",
+    reason = {"GO": "K1, K2 and K3 pass.", "GREY": "K1 and K2 pass; K3 simulation fails. Investigate workload fit before further integration.",
               "NO-GO": "K1 (correctness) or K2 (kernel overhead) fails.",
               "INCOMPLETE": "A deciding bar was not measured; see the N/A rows."}[ev["verdict"]]
     L = [f"# Kill test results\n\n**Verdict: {ev['verdict']}.** {reason}\n",
+         f"Failed stages (latest attempt): {ev['failed_stages'] or 'none recorded'}.\n",
+         f"Evidence scope: {ev['evidence_scope']}. A GO here is permission to test integration, not a production claim.\n",
          f"GPU spend, phase 1: {ev['spend_usd']:.2f} USD (cap 25).\n", "## Bars\n", "| group | bar | result |", "|---|---|---|"]
     for g in (ev["k1"], ev["k2"]):
         L += [f"| {g.group_id} | {v.bar_id} | {tag[v.passed]}: {v.detail} |" for v in g.verdicts]
@@ -231,7 +253,7 @@ def render(ev: dict) -> str:
     L += ["", "## Threats to validity\n",
           f"- B2 is {b2.get('note') or 'not measured'}.",
           f"- B5 (vLLM LoRA ops): status {b5.get('status', 'not measured')}.",
-          f"- K3 swap cost: {'measured ' + _fmt(ev['swap_ms']) + ' ms' if ev['swap_ms'] is not None else 'simulator default (not measured)'}.",
+          f"- K3 swap cost: {'measured ' + _fmt(ev['swap_ms']) + ' ms' if ev['swap_ms'] is not None else 'not measured; K3 cannot decide the verdict'}.",
           "- K3 uses a synthetic trace fitted to the published GenTD26 statistics unless a real trace was loaded.", ""]
     return "\n".join(L)
 

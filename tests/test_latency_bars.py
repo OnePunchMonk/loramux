@@ -5,7 +5,7 @@ from bench.latency_bars import evaluate, render
 
 
 def _w(path, rows):
-    write_csv(path, rows, {})
+    write_csv(path, rows, {"timer": "cuda"})
     return path
 
 
@@ -39,3 +39,16 @@ def test_missing_inputs_are_not_measured_and_lossy_stays_off(tmp_path):
     assert all(v.passed is None for v in ev["singles"].values())
     assert all(g.passed is None for g in ev["groups"].values())
     assert ev["decisions"] == {"fp8_storage_default": False, "svd_truncation_default": False}
+
+
+def test_cpu_payload_and_missing_lpips_stay_unmeasured(tmp_path):
+    p = tmp_path / "cpu.csv"
+    write_csv(p, [{"rank": 32, "targets": "attn", "source_bytes": 100, "blob_bytes": 50,
+                   "load_ms": 1.0, "h2d_gbps": 25}], {"timer": "cpu"})
+    l = _w(tmp_path / "lossy.csv", [{"variant": "fp8", "psnr": 40.0, "lpips": None,
+                                    "bytes_exact": 100, "bytes_variant": 50,
+                                    "slots_per_gb_exact": 10, "slots_per_gb_variant": 20}])
+    ev = evaluate(payload=p, lossy=l)
+    assert ev["groups"]["L4"].passed is None
+    assert ev["singles"]["P1"].value == .5
+    assert ev["decisions"]["fp8_storage_default"] is False

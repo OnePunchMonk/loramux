@@ -5,6 +5,7 @@ import csv
 import datetime as dt
 import importlib.metadata as md
 import io
+import os
 import platform
 import random
 import socket
@@ -54,9 +55,13 @@ def timer_kind() -> str:
 def collect_env() -> dict:
     """Versions, GPU, host and UTC time for a results header. Values are str or None. Never raises."""
     return {
+        "git_commit": os.environ.get("LORAMUX_COMMIT") or _safe(
+            lambda: subprocess.check_output(["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()),
         "python": _safe(platform.python_version),
         "torch": _safe(lambda: torch.__version__),
         "triton": _pkg_version("triton"),
+        "vllm": _pkg_version("vllm"),
+        "vllm_omni": _pkg_version("vllm-omni"),
         "diffusers": _pkg_version("diffusers"),
         "safetensors": _pkg_version("safetensors"),
         "timer": _safe(timer_kind),

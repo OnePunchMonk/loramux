@@ -36,7 +36,10 @@ PCTL = {"p50": 50, "p90": 90, "p99": 99}
 
 
 def _rows(path) -> list[dict]:
-    return read_csv(path)[1] if path and Path(path).exists() else []
+    if not path or not Path(path).exists():
+        return []
+    env, rows = read_csv(path)
+    return [{**env, **row} for row in rows]
 
 
 def _pct(xs, q) -> float | None:
@@ -67,7 +70,7 @@ def l3(mixed07, steps):
 
 
 def l4(payload):
-    rows = [r for r in payload if int(r.get("rank") or 0) == 32 and r.get("targets") == "attn"]
+    rows = [r for r in payload if r.get("timer") == "cuda" and int(r.get("rank") or 0) == 32 and r.get("targets") == "attn"]
     ms = _pct([r["load_ms"] for r in rows], "p50")
     bw = _pct([(r["blob_bytes"] / (r["load_ms"] / 1e3)) / (r["h2d_gbps"] * 1e9) for r in rows if r["load_ms"]], "p50")
     return ms, bw
@@ -82,7 +85,9 @@ def l5(steps):
 
 def p_values(lossy, variant):
     rows = [r for r in lossy if r.get("variant") == variant]
-    mean = lambda c: float(np.mean([r[c] for r in rows])) if rows else None
+    def mean(c):
+        xs = [float(r[c]) for r in rows if r.get(c) not in (None, "")]
+        return float(np.mean(xs)) if len(xs) == len(rows) and xs else None
     return {"psnr": mean("psnr"), "lpips": mean("lpips"),
             "slots": _pct([r["slots_per_gb_variant"] / r["slots_per_gb_exact"] for r in rows], "p50"),
             "saved": _pct([r["bytes_exact"] - r["bytes_variant"] for r in rows], "p50")}

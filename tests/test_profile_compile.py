@@ -63,3 +63,17 @@ def test_patch_set_found_before_regional_compile():
     lora_rows = [r for r in rows if r["kind"] != "base"]
     assert lora_rows and all(r["n_patched"] == want for r in lora_rows), [r["n_patched"] for r in lora_rows]
     torch._dynamo.reset()
+
+
+def test_profiler_does_not_retain_inputs_for_other_batch_sizes():
+    import weakref
+    t = ToyDiTTarget()
+    make = t.make_inputs
+    refs = []
+    def inputs(*args):
+        assert not any(r() is not None for r in refs), "previous batch inputs still live"
+        batch = make(*args)
+        refs[:] = [weakref.ref(v) for v in batch.values() if isinstance(v, torch.Tensor)]
+        return batch
+    t.make_inputs = inputs
+    profile_target(t, batch_sizes=(1, 2), k_values=(2,), rank=4, rounds=1, warmup=0, iters=1)

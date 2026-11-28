@@ -182,7 +182,7 @@ class MixedLoRA:
         pairs = [self._slot(r) for r in request_ids]
         slots = [s for (s, _), n in zip(pairs, reps, strict=True) for _ in range(n)]
         scales = [c for (_, c), n in zip(pairs, reps, strict=True) for _ in range(n)]
-        with lora_batch(build_meta(slots, scales, r_max=self.pool.r_max, device=self.pool.device)):
+        with lora_batch(build_meta(slots, scales, r_max=self.pool.r_max, device=self.pool.device, per_row_2d=True)):
             yield
 
     # ---- worker hooks -----------------------------------------------------------------------------------------

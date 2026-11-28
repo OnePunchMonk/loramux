@@ -11,7 +11,13 @@ under the repo's relative `results/` directory is also copied into the volume af
 
   modal volume get loramux-results <remote-path> ./results
 """
+import os
+import subprocess
+
 import modal
+
+_SOURCE_COMMIT = os.environ.get("LORAMUX_COMMIT") or subprocess.check_output(
+    ["git", "rev-parse", "HEAD"], text=True).strip()
 
 app = modal.App("loramux")
 results_vol = modal.Volume.from_name("loramux-results", create_if_missing=True)
@@ -27,21 +33,33 @@ _PY_DEPS = [
     "pandas", "matplotlib", "scipy",
     "diffusers==0.43.0", "transformers==5.23.0", "accelerate==1.16.0", "peft==0.22.0",
 ]
-_src = lambda img: img.env({"PYTHONPATH": "/work"}).add_local_dir(
+_src = lambda img: img.env({"PYTHONPATH": "/work", "LORAMUX_COMMIT": _SOURCE_COMMIT}).add_local_dir(
     ".", "/work", ignore=["results", ".git", "docs", "**/__pycache__"])
 _cpu = modal.Image.debian_slim(python_version="3.11").pip_install(*_PY_DEPS)
 _gpu = _cpu.pip_install("triton", "torchvision==0.23.0", "lpips")   # lpips: K1c's perceptual metric
 _hf_env = {"HF_HOME": HF}
 base = _src(_cpu.env(_hf_env))
 gpu_img = _src(_gpu.env(_hf_env))
+_upstream = modal.Image.debian_slim(python_version="3.11").pip_install(
+    "vllm-omni==0.32.0", "pytest", "pandas", "matplotlib", "scipy", "safetensors")
+upstream_img = _src(_upstream.env(_hf_env))
 # Modal H100 SXM5 list rate, $0.001097/s (~$3.95/h), checked 2026-11-20 against third-party price trackers.
 # GPU only: CPU and memory are billed on top. Re-check Modal's pricing page before a large run.
 H100_USD_PER_HOUR = 3.95
 
 
+def _require_cuda() -> None:
+    import torch
+    if not torch.cuda.is_available():
+        raise RuntimeError("GPU validation requires CUDA; CPU fallback is not evidence")
+    if os.environ.get("TRITON_INTERPRET", "0") not in ("", "0"):
+        raise RuntimeError("GPU validation must run compiled kernels, not the Triton interpreter")
+
+
 def _run(cmd: list[str]) -> int:
     import subprocess
-    return subprocess.run(cmd, check=False, cwd="/work").returncode
+    subprocess.run(cmd, check=True, cwd="/work")
+    return 0
 
 
 def _persist_results() -> list[str]:
@@ -69,15 +87,24 @@ def cpu_tests():
 
 @app.function(image=gpu_img, gpu="H100!", timeout=1800)
 def gpu_tests():
+    _require_cuda()
     return _run(["python", "-m", "pytest", "-q", "-m", "gpu", "/work/tests"])
+
+
+def _run_bench(script: str, args: str) -> dict:
+    import shlex
+    results_vol.reload()
+    try:
+        rc = _run(["python", "-m", script, *shlex.split(args)])
+    finally:
+        copied = _persist_results()
+    return {"returncode": rc, "copied_from_work_results": copied}
 
 
 @app.function(image=base, timeout=3600, cpu=2, volumes={RESULTS: results_vol})
 def bench_cpu(script: str, args: str = "") -> dict:
     """Run `python -m <script> <args>`; outputs persist in the `loramux-results` volume."""
-    import shlex
-    rc = _run(["python", "-m", script, *shlex.split(args)])
-    return {"returncode": rc, "copied_from_work_results": _persist_results()}
+    return _run_bench(script, args)
 
 
 @app.function(image=base, timeout=900, cpu=2, volumes={HF: hf_vol})
@@ -126,12 +153,20 @@ def bench_gpu(script: str, args: str, est_minutes: float) -> dict:
     Outputs persist in the `loramux-results` volume (write under /results, or the relative results/ directory).
     """
     import json
-    import shlex
 
+    _require_cuda()
     from bench.common import collect_env
     from bench.spend import check_caps, estimate
     print(json.dumps(collect_env(), indent=2))
     est_usd = estimate("H100", est_minutes, H100_USD_PER_HOUR)
     check_caps("/work/SPEND.md", new_est=est_usd)  # raises SpendCapError before the script uses the GPU
-    rc = _run(["python", "-m", script, *shlex.split(args)])
-    return {"returncode": rc, "copied_from_work_results": _persist_results()}
+    return _run_bench(script, args)
+
+
+@app.function(image=upstream_img, gpu="H100!", timeout=3600, volumes={RESULTS: results_vol, HF: hf_vol})
+def upstream_swap(args: str, est_minutes: float) -> dict:
+    """Measure real cached-adapter switching; separate engine dependency stack, same spend guard."""
+    _require_cuda()
+    from bench.spend import check_caps, estimate
+    check_caps("/work/SPEND.md", new_est=estimate("H100", est_minutes, H100_USD_PER_HOUR))
+    return _run_bench("bench.vllm_omni_swap_cost", args)

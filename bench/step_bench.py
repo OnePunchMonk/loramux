@@ -284,7 +284,8 @@ def run_step_bench(target: StepTarget, *, bs: int = 8, k: int | None = None, ran
     k = k or bs
     rows: list[dict] = []
     common = {"model": target.name, "bs": bs, "rows_per_req": rows_per_req, "k": k, "rank": rank,
-              "attn_slices": attn_slices}
+              "attn_slices": attn_slices, "timer": "cuda" if str(target.device).startswith("cuda") else "cpu",
+              "device": str(target.device)}
     with torch.no_grad():
         inputs = target.make_inputs(bs, rows_per_req)
         base_fns: dict[str, Callable] = {}

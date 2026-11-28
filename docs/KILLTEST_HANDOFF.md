@@ -1,92 +1,126 @@
-# Kill test on Modal: handoff and cost estimate
+# Staged validation and decision flow
 
-Goal: one GO / GREY / NO-GO / INCOMPLETE verdict for loramux (mixed-adapter LoRA batching for DiT serving), from the
-bars in `HANDOFF.md` §5 (fixed; do not edit after seeing data). Everything here runs from PR #3 (`l0/plumbing`).
-Never run pytest or benches locally (checklist rule): use Modal.
+Run from PR #3 (`l0/plumbing`). Use Modal for pytest and benchmarks, not a laptop.
+Use a fresh result directory per source commit, model and configuration. Preserve failed
+runs rather than overwriting them. Fetch artifacts after every stage and update `SPEND.md`
+with actual spend before launching the next GPU stage. Check current platform prices;
+stage duration estimates are planning inputs, not enforced runtime budgets.
 
-## What is and is not verified
+## Current evidence
 
-- Verified on CPU: 293 tests, the kill-test verdict logic on synthetic CSVs, the Triton kernels in the interpreter
-  (fp32 only), the fused kernel, the vLLM-Omni scheduler-key patch against the real vllm_omni source (vllm stubbed).
-- **Never run on a GPU:** every bf16 kernel, the CUDA load path, the fused kernel, CUDA graphs, torch.compile of the
-  real Qwen-Image transformer, all K1/K2/K3 stages. Expect a first-run bug or two; the smoke step below is there to
-  find them cheaply.
-- Modal wiring (`modal_app.py`) is new and was never executed (modal is not installed in my sandbox; the file parses
-  and passes the dep-guard test). Treat step 0 as the test of it.
+GPU correctness, real model performance and real vLLM-Omni serving remain unverified.
+The CPU regression attempt on 2026-11-28 was rejected before execution because the
+Modal workspace exceeded its spend limit. Local Python compilation and whitespace
+checks passed. Added regression tests have not yet executed remotely.
 
-## Prerequisites
+A simulation GO only justifies trying integration. It does not establish production gains.
+The evaluator requires CUDA timings and a measured upstream cached-adapter switch cost
+matching the simulation header. Missing evidence stays INCOMPLETE. CPU fallback payloads
+can provide byte counts, but cannot decide GPU load latency/bandwidth bars. Synthetic
+trace runs are exploratory even when every numerical bar passes.
 
-1. `pip install modal && modal setup` on your machine; check out `l0/plumbing`.
-2. **Adapters:** K1b needs at least 2 real Qwen-Image LoRAs; the checklist asks for 4, in at least 2 file formats
-   (diffusers/PEFT plus Kohya or Comfy). Pick Hub repos yourself. Each must be a plain LoRA (no DoRA/LoKr/LoHa).
-3. `Qwen/Qwen-Image` is ungated, so no HF token is needed for it. If an adapter repo is gated, add a Modal secret and
-   attach it to `prefetch` (not wired).
-4. Re-check the H100 price on Modal's pricing page. The repo uses $3.95/h (`modal_app.H100_USD_PER_HOUR`), taken from
-   third-party trackers on 2026-11-20, not from Modal.
-
-## Steps
+## 1. CPU preflight
 
 ```bash
-# 0. CPU tests on Modal (tests the new image + wiring; ~minutes, pennies)
 modal run modal_app.py::cpu_tests
-
-# 1. Weights + adapters into the persistent volume (CPU only, ~60 GB for Qwen-Image; ~10-20 min)
-modal run modal_app.py::prefetch --repos "Qwen/Qwen-Image,<adapter repo 1>,<adapter repo 2>"
-#    -> prints {repo: [/hf/.../x.safetensors]}; use those paths as --adapter below.
-
-# 2. Log the estimate BEFORE launching (the spend guard reads SPEND.md inside the container: it ships with the code)
-python -c "from bench.spend import append_row; append_row(date='2026-11-20', run='killtest smoke', gpu='H100', minutes=10, est_usd=0.66)"
-
-# 3. GPU smoke: the two cheapest stages only (k1a, k2a need no model weights)
-modal run modal_app.py::bench_gpu --script bench.killtest \
-  --args "run --results /results/killtest --only k1a,k2a" --est-minutes 10
-#    Stop here if either stage fails; read /results/killtest/runlog.csv.
-
-# 4. Full run (log a 120 GPU-min / 7.90 USD estimate in SPEND.md first, same command as step 2)
-modal run modal_app.py::bench_gpu --script bench.killtest \
-  --args "run --results /results/killtest --adapter /hf/<a>.safetensors --adapter /hf/<b>.safetensors --adapter /hf/<c>.safetensors --adapter /hf/<d>.safetensors --only k2b,profile,k1bc,k3_512,k3_1024" \
-  --est-minutes 120
-#    Safer: launch k2b, profile and k1bc as three separate runs (--only k2b, then --only profile, then --only k1bc)
-#    so a late failure does not lose the earlier results; K3 stages are CPU and run on the saved profile CSV.
-
-# 5. Verdict (CPU) and fetch
-modal run modal_app.py::bench_cpu --script bench.killtest --args "evaluate --results /results/killtest --out /results/RESULTS_killtest.md"
-modal volume get loramux-results killtest ./results/killtest
-modal volume get loramux-results RESULTS_killtest.md .
-
-# 6. Log actual spend from the Modal dashboard (append_row with actual_usd=...), commit RESULTS_killtest.md.
 ```
 
-Stages (`python -m bench.killtest plan` prints them): k1a (per-linear rel. error), k2a (40-linear chain, B0..B5),
-k2b (Qwen-Image step overhead, eager + compiled), profile (T_base/T_uniform/T_mixed at bs 1..16, 512² and 1024²),
-k1bc (mixed == solo PSNR, loramux vs diffusers PSNR + LPIPS), k3_512 / k3_1024 (simulator, P1 vs P2 at ρ 0.7 and 0.9).
-The optional `swap` stage (real vLLM-Omni switch cost, `--vllm-omni`) is **not** runnable in this image (vllm-omni is
-not installed); without it K3 uses the simulator's default switch cost, which weakens K3. Add a vllm-omni image first
-if you want it.
+Stop on failure. This covers formats, metadata, failed-run cleanup, evaluator provenance,
+profiler input lifetimes and remote runner failure handling. Interpreter tests exercise
+fp32 kernels on CPU; they do not establish compiled bf16 CUDA correctness.
 
-## Reading the result
+## 2. Small GPU correctness smoke
 
-- NO-GO needs K1 or K2 to fail. K1 failing is a correctness problem: if K1c fails but K1b passes check scale
-  semantics and key mapping before numerics; if K1b fails try fp32 Z storage. K2 failing: one honest optimisation pass
-  (autotune, the fused kernel `MuxLinear(fused=True)`) before accepting NO-GO.
-- GREY: kernel fine, system value (K3) fails: upstream the kernel only.
-- INCOMPLETE: a deciding bar was not measured (any N/A row, an unmeasured regime). Not a pass.
-- If Qwen-Image OOMs on the 80 GB card in step_bench, rerun that stage with `--bs 4` and say so in the results.
+Once the CPU suite passes and the GPU estimate is logged:
 
-## Cost estimate (H100 at $3.95/h = $0.0658/min; GPU only, CPU/memory billed on top)
+```bash
+modal run modal_app.py::gpu_tests
+modal run modal_app.py::bench_gpu --script bench.killtest \
+  --args "run --results /results/decision/smoke --only k1a,k2a" --est-minutes 10
+```
 
-| scenario | GPU-min | USD | basis |
-|---|---|---|---|
-| Code's own stage estimates (k1a 2, k2a 4, k2b 8, profile 15, k1bc 20) | 49 | 3.23 | `bench.killtest.stages`; these assume warm models and no compile time |
-| Plus optional vLLM-Omni swap stage (15) | 64 | 4.21 | not runnable in the current image |
-| **Expected (log this)** | **100–120** | **6.6–7.9** | adds three model loads from the volume and torch.compile of a 60-block DiT, incl. the profile stage's ~10 compiled shapes |
-| Pessimistic single launch | 180 | 11.85 | equals the 3 h function timeout, the most one launch can bill |
-| One full re-run after a fix | +100–120 | +6.6–7.9 | |
+GPU tests cover the pool, bf16 kernels, scale/segment handling and compile paths. Keep
+fused kernels and CUDA graphs optional; investigate ordinary unfused correctness first.
+The runner stops on the first failed stage and writes each completed stage's run log.
+Remote benchmark wrappers preserve partial result files in `finally` and propagate failures.
+Hard termination can still interrupt persistence; prefer outputs directly under `/results`.
 
-Totals: smoke ($0.66) + full run ($7.90) + one re-run ($7.90) ≈ **$16**, under the phase-1 cap of **$25**
-(`bench.spend.check_caps` refuses a launch that would pass it; overall cap $200). Prefetch and the CPU stages cost
-pennies; Volume storage was not billed per GB when the repo's notes were written, but confirm on your plan.
+## 3. One-model batching feasibility
 
-How firm: the 49-minute row is the code's guess, not a measurement. The expected row is my judgement, mostly
-uncertain about compile time and model-load time on Qwen-Image. Treat $6–8 as the planning number and $12 as the
-ceiling per launch.
+Choose a real base model that fits the GPU and two or more compatible plain LoRAs.
+Download weights/adapters on CPU first (`prefetch`); dry-run format/key matching with
+`check_adapters`. Do not treat unsupported formats as numerical failures.
+
+Start with one resolution, rank 16, attention adapters and batch sizes 1, 2, 4:
+
+```bash
+modal run modal_app.py::bench_gpu --script bench.profile_steps \
+  --args "--kind qwen_image --model-id Qwen/Qwen-Image --resolutions 512 --batch-sizes 1,2,4 --k-values 2,4 --adapter-sets attn --modes eager --out /results/decision/profile_small.csv" \
+  --est-minutes 15
+```
+
+Compare base, same-adapter unmerged and mixed-adapter throughput (`bs / median_ms`),
+per-request step latency, and peak allocated GPU memory. Inputs are allocated one batch
+size at a time. Profile rows include compile scope, first-call time and patch coverage.
+The linear-chain B1 merged baseline is a useful lower bound; the real engine baseline
+in stage 5 must independently establish merged/keyed performance for this model.
+If batching offers little headroom, stop expanding the implementation. An OOM describes
+that configuration, not the validity of the idea. The fixed K2b acceptance workload is
+still bs=8, k=8, 1024 squared; a smaller smoke run cannot substitute for it.
+
+## 4. Real-adapter correctness
+
+Run K1b/K1c with at least four real adapters across two supported formats, identical
+seeds and sampling settings. Compare mixed output against separate requests and the
+Diffusers reference. Check alpha/r, strength, partial target coverage, CFG layouts,
+base-only rows and multiple outputs per request. First correct mapping or scale bugs;
+a correctness failure is not evidence that mixed batching has no system value.
+
+```bash
+modal run modal_app.py::bench_gpu --script bench.killtest \
+  --args "run --results /results/decision/full --only k1bc --adapter /hf/<a>.safetensors --adapter /hf/<b>.safetensors --adapter /hf/<c>.safetensors --adapter /hf/<d>.safetensors" \
+  --est-minutes 20
+```
+
+## 5. Actual upstream baseline and serving comparison
+
+`upstream_swap` uses a separate image pinned to vllm-omni 0.32.0, allowing its resolver
+to select compatible vLLM/PyTorch dependencies. Its build and runtime are unverified.
+
+```bash
+modal run modal_app.py::upstream_swap \
+  --args "--model Qwen/Qwen-Image --adapter /hf/<a>.safetensors --adapter /hf/<b>.safetensors --out /results/decision/full/swap.csv" \
+  --est-minutes 15
+```
+
+This measures cached switching, not concurrent serving. Warm all adapter paths, repeat
+measurements and inspect noise; negative median differences are clamped to zero when
+used as simulator penalties. Do not infer a precise activation cost from a noisy delta.
+
+Then validate the actual mixed integration in that pinned engine. Compare adapter-keyed
+and mixed serving at identical memory limits, maximum batch sizes, compile/cache settings,
+model revision, prompts, steps and adapter residency. Exercise low concurrency, a dominant
+hot adapter, diverse adapters, mixed base/LoRA requests, cancellations and load pressure.
+Report completed images/s, p50/p95/p99 E2E latency, queue/adapter waits, failures and peak
+memory under the same offered load. No automated end-to-end engine comparison currently
+exists here; this stage remains required before claiming a serving improvement.
+
+## 6. Expand only after a useful result
+
+Run the original K2b/profile workloads in separate launches, then replay them on CPU.
+Run both measured-switch-cost and zero-switch-cost sensitivity simulations. Store zero-cost
+results in a separate sensitivity directory so they cannot be mistaken for primary results.
+For example (set `MEASURED_MS` from `swap.csv`, and use the selected profile's resolution,
+mode and target set):
+
+```bash
+modal run modal_app.py::bench_cpu --script bench.sim.replay_sim \
+  --args "--profile /results/decision/profile_small.csv --resolution 512 --targets attn --mode eager --max-bs 4 --swap-ms 0 --out /results/decision/sensitivity/zero"
+```
+
+The synthetic trace is a workload hypothesis. Preserve real traffic's base-model and
+shape compatibility, temporal locality and adapter skew when validating workload fit.
+Only then expand resolution, batch size, adapter targets, fused kernels and CUDA graphs.
+Do not change the pre-registered numeric bars after seeing results.
+
+Fetch results with `modal volume get loramux-results <remote-path> <local-path>`.

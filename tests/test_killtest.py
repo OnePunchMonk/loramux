@@ -23,9 +23,9 @@ def _results(d, *, k1a_err=1e-4, b4=8.0, b2=20.0, attn=3.0, all_=10.0, p99_ratio
     write_csv(d / "k1bc.csv", [{"check": "K1b", "status": "ok", "psnr": 50.0},
                                {"check": "K1c", "status": "ok", "psnr": 40.0, "lpips": 0.01}], {})
     write_csv(d / "k2a.csv", [{"baseline": b, "status": "ok", "tokens_requested": 4096, "tokens": 4096,
-                               "overhead_pct": v, "note": "x"} for b, v in (("B0", 0.0), ("B2", b2), ("B4", b4))], {})
+                               "overhead_pct": v, "note": "x", "device": "cuda", "timer": "cuda"} for b, v in (("B0", 0.0), ("B2", b2), ("B4", b4))], {})
     if attn is not None:
-        w = {"model": "qwen_image_1024", "bs": 8, "k": 8}
+        w = {"model": "qwen_image_1024", "bs": 8, "k": 8, "timer": "cuda"}
         smoke = {"model": "qwen_image_512", "bs": 1, "k": 1}   # not the preregistered workload: ignored
         write_csv(d / "k2b_qwen_image.csv", [{**w, "mode": "compile", "adapters": "attn", "overhead_pct": attn},
                                              {**w, "mode": "compile", "adapters": "all", "overhead_pct": all_},
@@ -36,7 +36,8 @@ def _results(d, *, k1a_err=1e-4, b4=8.0, b2=20.0, attn=3.0, all_=10.0, p99_ratio
     for rho in rhos:
         rows += [{"rho": rho, "policy": "P1", "throughput_rps": 1.0, "p99_ms": 100.0},
                  {"rho": rho, "policy": "P2", "throughput_rps": thr_ratio, "p99_ms": 100.0 * p99_ratio}]
-    write_csv(d / "sim_qwen_image_1024_summary.csv", rows, {})
+    write_csv(d / "sim_qwen_image_1024_summary.csv", rows, {"profile_timer": "cuda", "swap_ms": 0.0})
+    write_csv(d / "swap.csv", [{"metric": "swap_cost_ms", "pattern": "alternate", "median_ms": 0.0}], {"timer": "cuda"})
     return d
 
 
@@ -72,3 +73,44 @@ def test_run_checks_caps_before_any_stage_and_logs(tmp_path):
     assert not (c.results / "runlog.csv").exists()
     log = run(c, only={"k3_512"}, dry_run=True, spend_path=str(spend))  # CPU-only stage: no cap check
     assert [r["stage"] for r in log] == ["k3_512"] and (c.results / "runlog.csv").exists()
+
+
+def test_cpu_timings_and_missing_swap_cannot_produce_go(tmp_path):
+    from bench.common import read_csv
+    d = _results(tmp_path)
+    (d / "swap.csv").unlink()
+    ev = evaluate(d, spend_path=str(d / "SPEND.md"))
+    assert ev["verdict"] == "INCOMPLETE" and ev["k3"] is None
+    env, rows = read_csv(d / "k2a.csv")
+    write_csv(d / "k2a.csv", [dict(r, device="cpu", timer="cpu") for r in rows], env)
+    assert evaluate(d, spend_path=str(d / "SPEND.md"))["k2a_rows"] == {}
+
+
+def test_runner_stops_on_first_failure_and_keeps_log(tmp_path, monkeypatch):
+    calls = []
+    def fail(cmd, **kw):
+        calls.append(cmd)
+        return type("Result", (), {"returncode": 7})()
+    monkeypatch.setattr("bench.killtest.subprocess.run", fail)
+    monkeypatch.setattr("bench.killtest.collect_env", lambda: {})
+    log = run(Config(tmp_path), only={"k1a", "k2a"}, spend_path=str(tmp_path / "SPEND.md"))
+    assert len(calls) == len(log) == 1 and log[0]["returncode"] == 7
+    assert (tmp_path / "runlog.csv").exists()
+
+
+def test_stale_success_artifacts_do_not_override_failed_stage(tmp_path):
+    d = _results(tmp_path)
+    write_csv(d / "runlog.csv", [{"stage": "k2a", "returncode": 1}], {})
+    ev = evaluate(d, spend_path=str(d / "SPEND.md"))
+    assert ev["verdict"] == "INCOMPLETE" and ev["failed_stages"] == ["k2a"]
+
+
+def test_cpu_k2b_and_stale_swap_cost_stay_unmeasured(tmp_path):
+    from bench.common import read_csv
+    d = _results(tmp_path)
+    env, rows = read_csv(d / "k2b_qwen_image.csv")
+    write_csv(d / "k2b_qwen_image.csv", [dict(r, timer="cpu") for r in rows], env)
+    ev = evaluate(d, spend_path=str(d / "SPEND.md"))
+    assert ev["k2b_rows"] == [] and ev["verdict"] == "INCOMPLETE"
+    write_csv(d / "swap.csv", [{"metric": "swap_cost_ms", "pattern": "alternate", "median_ms": 25.0}], {"timer": "cuda"})
+    assert evaluate(d, spend_path=str(d / "SPEND.md"))["k3"] is None

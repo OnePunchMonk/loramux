@@ -446,10 +446,12 @@ class _PostWorker:
                 r.post = {"t_vae": t_vae, "t_enc": t, "t_sent": t, "jpeg": jpeg}
 
     def drain(self) -> None:
-        for f in self.futs:
-            f.result()
-        if self.pool is not None:
-            self.pool.shutdown()
+        try:
+            for f in self.futs:
+                f.result()
+        finally:
+            if self.pool is not None:
+                self.pool.shutdown()
 
 
 class _Null:
@@ -586,6 +588,7 @@ class ServeLoop:
         except RuntimeError:
             return                              # no evictable slot right now
         r.slot = self.pool.acquire(r.key, loading_ok=True)   # admitted only once is_ready (below)
+        self._held[id(r)] = r
         r.t_issue = now
         if src is not AdapterSource.GPU_HIT or r.key not in self._key_ready:
             cost = self.cost.h2d(src, r.key) if self.clock.virtual else 0.0
@@ -612,6 +615,15 @@ class ServeLoop:
     # ---- main loop
 
     def run(self, trace: list[Request]) -> ServeResult:
+        self._held = {}
+        try:
+            return self._run(trace)
+        finally:
+            for r in self._held.values():
+                self.pool.release(r.key)
+            self._held.clear()
+
+    def _run(self, trace: list[Request]) -> ServeResult:
         self.clock.start()
         self._key_ready = {}
         self._load_free = 0.0
@@ -623,81 +635,84 @@ class ServeLoop:
         post = _PostWorker(self)
         finished: list[_Live] = []
         pending_swap = 0.0
-        while pending or waiting or running:
-            now = self.clock.now()
-            new = []
-            while pending and pending[0].t_arrive <= now:
-                q = pending.popleft()
-                key, scale = self.key_fn(q)
-                src = AdapterSource.NONE if key is None else (
-                    AdapterSource.CPU_HIT if self.policy == "keyed" else _source(self.pool, key))
-                new.append(_Live(q, key, scale, q.t_arrive, src, flow_sigmas(q.steps, self.shift)))
-            if new:
-                for r in new:
-                    self._issue(r)
-                embeds, _ = self._timed(self.cost.text(len(new)),
-                                        lambda new=new: self.model.encode_text([self.prompt_fn(r.req) for r in new]))
-                t_text = self.clock.now()
-                for i, r in enumerate(new):
-                    r.t_text = t_text
-                    if self.model is not None:
-                        r.embeds = embeds[i]
-                        r.latents = self.model.init_latents(r.req)
-                waiting.extend(new)
-            eligible = [r for r in waiting if r.t_text is not None and self._adapter_ready(r)]
-            admits, g = select_admits(self.policy, eligible, len(running), group, self.max_bs)
-            if admits:
-                if self.policy == "keyed" and g != self.merged:
-                    pending_swap += self._swap(g)
-                    res.swaps += 1
-                group = g
-                for r in admits:
-                    waiting.remove(r)
-                running.extend(admits)
-            if not running:
-                nxt = [pending[0].t_arrive] if pending else []
-                nxt += [r.ready_at for r in waiting if r.ready_at is not None and r.ready_at > now]
-                if not nxt:
-                    if waiting and not self.clock.virtual:
-                        time.sleep(RealClock.poll_s)
+        try:
+            while pending or waiting or running:
+                now = self.clock.now()
+                new = []
+                while pending and pending[0].t_arrive <= now:
+                    q = pending.popleft()
+                    key, scale = self.key_fn(q)
+                    src = AdapterSource.NONE if key is None else (
+                        AdapterSource.CPU_HIT if self.policy == "keyed" else _source(self.pool, key))
+                    new.append(_Live(q, key, scale, q.t_arrive, src, flow_sigmas(q.steps, self.shift)))
+                if new:
+                    for r in new:
+                        self._issue(r)
+                    embeds, _ = self._timed(self.cost.text(len(new)),
+                                            lambda new=new: self.model.encode_text([self.prompt_fn(r.req) for r in new]))
+                    t_text = self.clock.now()
+                    for i, r in enumerate(new):
+                        r.t_text = t_text
+                        if self.model is not None:
+                            r.embeds = embeds[i]
+                            r.latents = self.model.init_latents(r.req)
+                    waiting.extend(new)
+                eligible = [r for r in waiting if r.t_text is not None and self._adapter_ready(r)]
+                admits, g = select_admits(self.policy, eligible, len(running), group, self.max_bs)
+                if admits:
+                    if self.policy == "keyed" and g != self.merged:
+                        pending_swap += self._swap(g)
+                        res.swaps += 1
+                    group = g
+                    for r in admits:
+                        waiting.remove(r)
+                    running.extend(admits)
+                if not running:
+                    nxt = [pending[0].t_arrive] if pending else []
+                    nxt += [r.ready_at for r in waiting if r.ready_at is not None and r.ready_at > now]
+                    if not nxt:
+                        if waiting and not self.clock.virtual:
+                            time.sleep(RealClock.poll_s)
+                            continue
+                        if waiting:
+                            raise RuntimeError(f"{len(waiting)} requests can never be admitted (all slots pinned?)")
                         continue
-                    if waiting:
-                        raise RuntimeError(f"{len(waiting)} requests can never be admitted (all slots pinned?)")
+                    target = min(nxt)
+                    if not self.clock.virtual:
+                        target = min(target, now + RealClock.poll_s) if waiting else target
+                    self.clock.sleep_until(target)
                     continue
-                target = min(nxt)
-                if not self.clock.virtual:
-                    target = min(target, now + RealClock.poll_s) if waiting else target
-                self.clock.sleep_until(target)
-                continue
-            t_start = self.clock.now()
-            for r in running:
-                if r.t_first is None:
-                    r.t_first = t_start
-            step_s, k = self._step(running)
-            t_end = self.clock.now()
-            res.step_groups.append([r.group for r in running])
-            res.step_rows.append({"t": t_start, "bs": len(running), "k_distinct": k, "step_ms": 1e3 * step_s,
-                                  "policy": self.policy, "swap_ms": 1e3 * pending_swap, "post_ms": 0.0})
-            pending_swap = 0.0
-            done = []
-            for r in running:
-                r.step += 1
-                if r.step >= r.req.steps:
-                    r.t_last = t_end
-                    done.append(r)
-            if done:
-                running = [r for r in running if r.t_last is None]
-                for r in done:
-                    if self.policy == "mixed" and r.key is not None:
-                        self.pool.release(r.key)
-                t_post = time.perf_counter()
-                post.submit(done, t_end)
-                if not self.clock.virtual:  # main-thread time handing off VAE + encode (L5); virtual: 0 by design
-                    res.step_rows[-1]["post_ms"] = 1e3 * (time.perf_counter() - t_post)
-                finished.extend(done)
-            if not running:
-                group = None
-        post.drain()
+                t_start = self.clock.now()
+                for r in running:
+                    if r.t_first is None:
+                        r.t_first = t_start
+                step_s, k = self._step(running)
+                t_end = self.clock.now()
+                res.step_groups.append([r.group for r in running])
+                res.step_rows.append({"t": t_start, "bs": len(running), "k_distinct": k, "step_ms": 1e3 * step_s,
+                                      "policy": self.policy, "swap_ms": 1e3 * pending_swap, "post_ms": 0.0})
+                pending_swap = 0.0
+                done = []
+                for r in running:
+                    r.step += 1
+                    if r.step >= r.req.steps:
+                        r.t_last = t_end
+                        done.append(r)
+                if done:
+                    running = [r for r in running if r.t_last is None]
+                    for r in done:
+                        if self.policy == "mixed" and r.key is not None:
+                            self.pool.release(r.key)
+                            self._held.pop(id(r), None)
+                    t_post = time.perf_counter()
+                    post.submit(done, t_end)
+                    if not self.clock.virtual:  # main-thread time handing off VAE + encode (L5); virtual: 0 by design
+                        res.step_rows[-1]["post_ms"] = 1e3 * (time.perf_counter() - t_post)
+                    finished.extend(done)
+                if not running:
+                    group = None
+        finally:
+            post.drain()
         for r in finished:
             p = r.post
             res.log.append(RequestTimeline(
