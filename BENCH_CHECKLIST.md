@@ -37,12 +37,16 @@ Tick a box only when the result CSV is under `results/` and the number is in the
 - [ ] Tokens 1024 / 4096 / 16384
 - [ ] B0 no LoRA
 - [ ] B1 merged weights (lower bound)
-- [ ] B2 vLLM-Omni wrapper (real import, or labelled reimplementation)
+- [ ] B2 vLLM-Omni wrapper: real import of `vllm_omni.lora.layers` at a pinned commit (record the hash). It now uses in-place `torch.addmm(out=)`, so a full-width-delta reimplementation is stale; only use one if labelled
+- [ ] Rerun the issue 5053 microbench on the pinned commit; check whether +12 / +20 / +30% still holds
 - [ ] B3 `torch_ref` per-segment bmm
 - [ ] B4 loramux v1
 - [ ] B5 vLLM `lora_shrink` / `lora_expand`
+- [ ] B6 SGLang-Diffusion in-GEMM path (`_add_lora_delta_in_gemm`: `x @ Aᵀ`, then `out.addmm_(hidden, Bᵀ)`), applied per adapter group since it has no per-row adapters. Real import from `sglang.multimodal_gen.runtime.layers.lora.linear`, or a labelled reimplementation
 - [ ] Pass: B4 overhead vs B0 at 4096 tokens ≤ ½ of B2 overhead
+- [ ] Note in results: this bar was set against the old B2 numbers; if the current B2 is already near roofline, report B4 vs B2, B6 and roofline together. Do not change the bar
 - [ ] Sanity: B2 reproduces issue 5053 trend (+12 / +20 / +30%) within reason
+- [ ] Also report B4 vs B6; B6 is the strongest unmerged baseline that skips the full-width delta
 - [ ] If B5 meets the bar, use it instead of the new kernel
 - [ ] Per-linear overhead vs roofline table (§3.6); `ncu` if > 1.3× predicted
 
@@ -52,6 +56,7 @@ Tick a box only when the result CSV is under `results/` and the number is in the
 - [ ] Eager and compiled
 - [ ] Pass (compiled): attention-only ≤ 5%, all-linear ≤ 12%
 - [ ] Reported per model (Qwen-Image, Klein 4B) and per regime, not averaged
+- [ ] Compiled small-model case (SD3.5-Medium, rank 32, `torch.compile`): vLLM-Omni wrapper reportedly adds overhead beyond the matmuls under compile (issue 5053 comment); check B2 vs B4 there
 - [ ] One honest optimization pass before any NO-GO: autotune, grouped shrink, B5
 
 ## 5. K3 system value
