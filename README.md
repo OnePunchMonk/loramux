@@ -42,6 +42,8 @@ client -> scheduler -> adapter pool -> DiT denoise loop -> VAE -> image
 
 The scheduler admits a request into the running batch once its adapter is on the GPU. The batch key is model, resolution, step count and CFG on/off. It does not include the adapter.
 
+The scheduler also keeps text encoding adapter-free: prompt embeddings go through one shared cache keyed by `(encoder_id, prompt, max_len)`, so requests with the same prompt and different LoRAs encode it once. See the next diagram.
+
 ### Inside one linear layer
 
 ![LLD](docs/lld.png)
@@ -67,9 +69,15 @@ Details that matter:
 
 Goal: a LoRA request should take about as long as a base-model request.
 
-- **Timeline.** When a request arrives, its adapter starts copying to the GPU on a side stream while the text encoder runs. If the copy finishes first, the adapter load adds no latency. VAE decode and image encoding run on separate streams so finished requests leave the batch immediately.
+- **Timeline.** When a request arrives, its adapter starts copying to the GPU on a side stream while the text encoder runs (prompt embeddings come from the shared cache when the prompt was seen before). If the copy finishes first, the adapter load adds no latency. VAE decode and image encoding run on separate streams so finished requests leave the batch immediately.
 - **Latency breakdown.** Every request logs: queue wait, adapter wait, text encode, denoise steps, VAE decode, image encode, response transfer. Adapter wait is only the part not hidden behind text encoding. It is split by where the adapter was (GPU, CPU, disk, or had to be downloaded).
 - **Adapter payload.** Each adapter is converted once to a single packed file: bf16, native rank (not padded), QKV already composed, `alpha/r` already folded in. Loading is one file read, one host-to-GPU copy, and one scatter kernel that writes into the slot. Optional lossy compression (FP8 storage, SVD rank truncation) is off by default and only enabled if image quality holds.
+
+### Port of Mind Lab's zero-cost multi-LoRA serving
+
+![Mind Lab port](docs/mindlab_port.png)
+
+Mind Lab's LLM design rests on one fact: the adapter never touches the part of the model whose output can be cached and shared. The same holds in a DiT, because LoRA only targets the transformer's linears and the text encoder and VAE carry no adapter. The diagram maps each Mind Lab idea to its loramux counterpart and marks what is new (the shared prompt-embedding cache), what already existed (segmented kernels, adapter pool), and what is not ported (prefill/decode pools, MoE locality). Details in [docs/mindlab-port.md](docs/mindlab-port.md).
 
 ## Plan
 
