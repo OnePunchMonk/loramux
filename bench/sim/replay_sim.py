@@ -58,6 +58,18 @@ class StepTable:
         self.bs_grid = sorted(self.base)
 
     @classmethod
+    def synthetic(cls, base_ms: float, per_row_ms: float, lora_ms: float = 0.0, per_k_ms: float = 0.0,
+                  max_bs: int = 16) -> StepTable:
+        """T_base(bs) = base_ms + per_row_ms*bs; T_uniform = base + lora_ms; T_mixed(bs, k) = uniform + per_k_ms*(k-1)."""
+        base, uni, mix = {}, {}, {}
+        for b in range(1, max_bs + 1):
+            base[b] = base_ms + per_row_ms * b
+            uni[b] = base[b] + lora_ms
+            for k in range(2, b + 1):
+                mix[(b, k)] = uni[b] + per_k_ms * (k - 1)
+        return cls(base, uni, mix)
+
+    @classmethod
     def from_rows(cls, rows: list[dict], *, model=None, resolution=None, mode="eager", targets="all",
                   rows_per_req=1) -> StepTable:
         want = {"model": model, "resolution": resolution, "mode": mode, "rows_per_req": rows_per_req}
@@ -100,6 +112,12 @@ class StepTable:
 
     def T_base(self, bs: int) -> float:
         return self._lin_bs(lambda b: self.base[b], bs)
+
+    # lowercase aliases used by the bench harness
+    t_base = T_base
+
+    def t_lora(self, bs: int, k: int) -> float:
+        return self.T_mixed(bs, k)
 
     def T_uniform(self, bs: int) -> float:
         if not self.uniform:
@@ -174,12 +192,12 @@ class SimPool:
 class TableCost(CostModel):
     """CostModel whose step time comes from a StepTable for one policy; all fixed costs in ms."""
 
-    def __init__(self, table: StepTable, policy: str, *, text_ms=0.0, vae_ms=0.0, encode_ms=0.0, transfer_ms=0.0,
-                 swap_ms=0.0, adapter_bytes=0, h2d_gbps=25.0):
+    def __init__(self, table: StepTable, policy: str, *, text_ms=0.0, text_per_prompt_ms=0.0, vae_ms=0.0,
+                 encode_ms=0.0, transfer_ms=0.0, swap_ms=0.0, adapter_bytes=0, h2d_gbps=25.0):
         if policy not in POLICY_MODE:
             raise ValueError(f"policy must be one of {tuple(POLICY_MODE)}")
-        super().__init__(text_s=text_ms / 1e3, vae_s=vae_ms / 1e3, encode_s=encode_ms / 1e3,
-                         transfer_s=transfer_ms / 1e3, swap_s=swap_ms / 1e3,
+        super().__init__(text_s=text_ms / 1e3, text_per_prompt_s=text_per_prompt_ms / 1e3, vae_s=vae_ms / 1e3,
+                         encode_s=encode_ms / 1e3, transfer_s=transfer_ms / 1e3, swap_s=swap_ms / 1e3,
                          h2d_s=adapter_bytes / (h2d_gbps * 1e9) if h2d_gbps > 0 else 0.0)
         self.table, self.policy = table, policy
 
@@ -197,10 +215,13 @@ class TableCost(CostModel):
         return 0.0 if self.policy == "P1" else super().h2d(source, key)
 
 
-def simulate(trace, table: StepTable, policy: str, *, max_bs: int = 8, slots: int = 32, **cost_kw) -> ServeResult:
-    """Replay `trace` (bench.trace Requests) under one policy. cost_kw: TableCost keywords."""
+def simulate(trace, table: StepTable, policy: str, *, max_bs: int = 8, slots: int = 32, text_cache=None,
+             text_encoder_id: str = "default", cache_bypass_fn=None, **cost_kw) -> ServeResult:
+    """Replay `trace` (bench.trace Requests) under one policy. cost_kw: TableCost keywords.
+    text_cache: a loramux TextEmbedCache shared across adapters (prompts encode once, whatever the LoRA)."""
     loop = ServeLoop(None, SimPool(slots), policy=POLICY_MODE[policy], max_bs=max_bs, clock=VirtualClock(),
-                     cost=TableCost(table, policy, **cost_kw))
+                     cost=TableCost(table, policy, **cost_kw), text_cache=text_cache,
+                     text_encoder_id=text_encoder_id, cache_bypass_fn=cache_bypass_fn)
     res = loop.run(trace)
     res.policy = policy
     return res

@@ -74,6 +74,7 @@ def test_interp_fp8w_kernels_match_dequantized(varlen):
 
 
 def test_fp8w_wrappers_reject_wrong_dtypes():
+    pytest.importorskip("triton")
     from loramux.ops.triton_shrink_fp8w import shrink_fp8w
     A = torch.zeros(2, 16, D_IN)
     with pytest.raises(TypeError, match="float8"):

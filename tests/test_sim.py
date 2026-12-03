@@ -1,11 +1,13 @@
-"""Simulator unit tests. Pure CPU, small traces."""
-import csv
+"""Simulator unit tests. Pure CPU, small traces. Exercises the ServeLoop-based replay_sim API:
+StepTable interpolation, per-request latency accounting, policy behavior, sweeps and validation."""
 import math
 
 import pytest
 
 from bench.sim import replay_sim as rs
 from bench.trace.synth_trace import Request, synth
+from loramux.latency import TERMS
+from loramux.textcache import TextEmbedCache
 
 
 def _table(lora=0.0, per_k=0.0):
@@ -13,136 +15,142 @@ def _table(lora=0.0, per_k=0.0):
 
 
 def _cfg(**kw):
-    base = dict(steps=4, max_bs=8, max_num_seqs=8, warmup_frac=0.0, default_adapter_mb=100.0)
+    """Keyword arguments for rs.simulate (max_bs/slots plus TableCost costs)."""
+    base = dict(max_bs=8, slots=8, text_ms=0.0, vae_ms=0.0, encode_ms=0.0, transfer_ms=0.0, swap_ms=0.0,
+                adapter_bytes=100e6, h2d_gbps=20.0)
     base.update(kw)
-    return rs.SimConfig(**base)
+    return base
 
 
 def test_steptable_interpolation():
-    t = rs.StepTable({1: 10.0, 4: 40.0}, {1: 11.0, 4: 44.0}, {4: {2: 48.0, 4: 52.0}})
-    assert t.t_base(1) == 10.0 and t.t_base(4) == 40.0
-    assert t.t_base(2) == pytest.approx(20.0)
-    assert t.t_lora(4, 0) == 40.0
-    assert t.t_lora(4, 1) == pytest.approx(44.0)
-    assert t.t_lora(4, 3) == pytest.approx(50.0)          # halfway between k=2 and k=4
-    assert t.t_lora(4, 8) == pytest.approx(52.0)          # clamps to the largest measured k
+    t = rs.StepTable({1: 10.0, 4: 40.0}, {1: 11.0, 4: 44.0}, {(4, 2): 48.0, (4, 4): 52.0})
+    assert t.T_base(1) == 10.0 and t.T_base(4) == 40.0
+    assert t.T_base(2) == pytest.approx(20.0)
+    assert t.T_mixed(4, 0) == 40.0
+    assert t.T_mixed(4, 1) == pytest.approx(44.0)
+    assert t.T_mixed(4, 3) == pytest.approx(50.0)          # halfway between k=2 and k=4
+    assert t.T_mixed(4, 4) == pytest.approx(52.0)
+    with pytest.raises(ValueError):
+        t.T_mixed(4, 8)                                    # k > bs is rejected, not extrapolated
 
 
 def test_single_request_exact_breakdown():
-    cfg = _cfg(text_encode_ms=10.0, vae_fixed_ms=20.0, image_encode_ms=3.0, response_ms=1.0,
-               h2d_gbps=20.0, disk_gbps=2.0)
-    tr = [Request(0, 0.0, (5,), (1.0,))]
-    reqs, _ = rs.simulate(tr, _table(), cfg, "P2")
-    r = reqs[0]
-    # disk 100 MB / 2 GB/s = 50 ms, then H2D 100 MB / 20 GB/s = 5 ms -> resident at 55 ms
-    assert r.t_resident == pytest.approx(55.0)
-    assert r.adapter_wait_ms == pytest.approx(45.0)
-    b = rs.breakdown(r, cfg)
-    assert b["steps"] == pytest.approx(4 * 12.0)
-    assert b["e2e"] == pytest.approx(55.0 + 48.0 + 20.0 + 3.0 + 1.0)
-    assert b["queue_wait"] == pytest.approx(0.0, abs=1e-9)
+    cfg = _cfg(text_ms=10.0, vae_ms=20.0, encode_ms=3.0, transfer_ms=1.0, h2d_gbps=20.0)
+    tr = [Request(0, 0.0, ("5",), (1.0,), steps=4)]
+    res = rs.simulate(tr, _table(), "P2", **cfg)
+    row = res.log.to_rows()[0]
+    # H2D 100 MB / 20 GB/s = 5 ms, hidden behind the 10 ms text encode -> adapter_wait 0
+    assert row["adapter_wait"] == pytest.approx(0.0, abs=1e-9)
+    assert row["text_encode"] == pytest.approx(10.0)
+    assert row["denoise"] == pytest.approx(4 * _table().T_mixed(1, 1))
+    assert row["vae_decode"] == pytest.approx(20.0)
+    assert sum(row[t] for t in TERMS if t != "e2e") == pytest.approx(row["e2e"], abs=1e-6)
 
 
-@pytest.mark.parametrize("policy", ["P1", "P1g", "P2", "P3"])
+@pytest.mark.parametrize("policy", ["P1", "P2", "P3"])
 def test_terms_sum_to_e2e(policy):
-    cfg = _cfg(text_encode_ms=5.0, text_encode_per_req_ms=1.0, vae_fixed_ms=8.0, vae_per_req_ms=2.0,
-               image_encode_ms=2.0, swap_ms=30.0, gpu_slots=4)
+    cfg = _cfg(text_ms=5.0, vae_ms=8.0, encode_ms=2.0, transfer_ms=1.0, swap_ms=30.0, slots=4)
     tr = synth(300, rate=8.0, seed=1)
-    reqs, _ = rs.simulate(tr, _table(0.1, 0.02), cfg, policy)
-    assert all(not math.isnan(r.t_done) for r in reqs)
-    for r in reqs:
-        b = rs.breakdown(r, cfg)
-        assert sum(b[t] for t in rs.TERMS) == pytest.approx(b["e2e"], abs=1e-6)
-        assert b["queue_wait"] >= -1e-6 and b["run_stall"] >= -1e-6
+    res = rs.simulate(tr, _table(0.1, 0.02), policy, **cfg)
+    rows = res.log.to_rows()
+    assert len(rows) == len(tr)
+    for row in rows:
+        assert not math.isnan(row["e2e"])
+        assert sum(row[t] for t in TERMS if t != "e2e") == pytest.approx(row["e2e"], abs=1e-6)
+        assert row["queue_wait"] >= -1e-6 and row["adapter_wait"] >= -1e-6
 
 
 def test_all_base_trace_policies_agree():
-    cfg = _cfg(text_encode_ms=3.0)
+    cfg = _cfg(text_ms=3.0)
     tr = [Request(i, 0.01 * i) for i in range(40)]
     out = {}
-    for p in ("P1", "P1g", "P2", "P3"):
-        reqs, _ = rs.simulate(tr, _table(0.2), cfg, p)
-        out[p] = [round(r.t_done, 6) for r in reqs]
-    assert out["P1"] == out["P2"] == out["P3"] == out["P1g"]
+    for p in ("P1", "P2", "P3"):
+        res = rs.simulate(tr, _table(0.2), p, **cfg)
+        out[p] = [round(r["t_sent"], 6) for r in res.log.to_rows()]
+    assert out["P1"] == out["P2"] == out["P3"]
 
 
 def test_p1_serializes_distinct_adapters():
-    cfg = _cfg(swap_ms=25.0, cpu_prewarm=True)
-    tr = [Request(i, 0.0, (i,), (1.0,)) for i in range(8)]
-    r1, s1 = rs.simulate(tr, _table(0.1), cfg, "P1")
-    r2, s2 = rs.simulate(tr, _table(0.1), cfg, "P2")
-    assert s1["swaps"] == 8 and s1["mean_batch"] == pytest.approx(1.0)
-    assert max(r.t_done for r in r2) < max(r.t_done for r in r1)
-    assert s2["mean_batch"] > 2          # loads land one by one, requests join at step boundaries
-
-
-def test_p1_fifo_head_of_line_vs_greedy():
-    cfg = _cfg(swap_ms=0.0, cpu_prewarm=True, steps=2)
-    # A, B, A arrive together: FIFO admits only the head's key and blocks at B; greedy admits both A
-    tr = [Request(0, 0.0, (1,), (1.0,)), Request(1, 0.0, (2,), (1.0,)), Request(2, 0.0, (1,), (1.0,))]
-    fifo, _ = rs.simulate(tr, _table(), cfg, "P1")
-    greedy, _ = rs.simulate(tr, _table(), cfg, "P1g")
-    f = {r.rid: r for r in fifo}
-    g = {r.rid: r for r in greedy}
-    assert f[2].t_admit > f[0].t_admit          # blocked behind B
-    assert g[2].t_admit == g[0].t_admit         # joins the first batch
+    cfg = _cfg(swap_ms=25.0, slots=8)
+    tr = [Request(i, 0.0, (f"ad{i}",), (1.0,), steps=4) for i in range(8)]
+    r1 = rs.simulate(tr, _table(0.1), "P1", **cfg)
+    r2 = rs.simulate(tr, _table(0.1), "P2", **cfg)
+    assert r1.swaps == 8
+    assert sum(s["bs"] for s in r1.step_rows) / len(r1.step_rows) == pytest.approx(1.0)
+    assert max(r["t_sent"] for r in r2.log.to_rows()) < max(r["t_sent"] for r in r1.log.to_rows())
+    assert sum(s["bs"] for s in r2.step_rows) / len(r2.step_rows) > 2   # P2 batches all eight at once
 
 
 def test_p3_is_a_bound():
-    cfg = _cfg(text_encode_ms=4.0, vae_fixed_ms=6.0, swap_ms=40.0, gpu_slots=4)
+    cfg = _cfg(text_ms=4.0, vae_ms=6.0, swap_ms=40.0, slots=4)
     tr = synth(400, rate=10.0, seed=3)
-    res = {}
-    for p in ("P1", "P2", "P3"):
-        reqs, _ = rs.simulate(tr, _table(0.15, 0.03), cfg, p)
-        res[p] = rs.summarize(reqs, cfg, {}, policy=p)
-    assert res["P3"]["p50_ms"] <= res["P2"]["p50_ms"] + 1e-9
+    res = {p: rs.summarize(rs.simulate(tr, _table(0.15, 0.03), p, **cfg)) for p in ("P1", "P2", "P3")}
+    assert res["P3"]["p50_ms"] <= res["P2"]["p50_ms"] + 1e-9     # P3 prices every step at T_base
     assert res["P3"]["p99_ms"] <= res["P1"]["p99_ms"] + 1e-9
 
 
 def test_slot_pinning_waits_for_release():
-    cfg = _cfg(gpu_slots=1, cpu_prewarm=True, h2d_gbps=100.0)
-    tr = [Request(0, 0.0, (1,), (1.0,)), Request(1, 0.0, (2,), (1.0,))]
-    reqs, stats = rs.simulate(tr, _table(), cfg, "P2")
-    a, b = reqs
-    assert b.t_admit >= a.t_last_step               # second adapter could not load until the slot was free
-    assert b.adapter_wait_ms > 0 and stats["tier_evict"] == 1
+    cfg = _cfg(slots=1, h2d_gbps=100.0)
+    tr = [Request(0, 0.0, ("a",), (1.0,), steps=3), Request(1, 0.0, ("b",), (1.0,), steps=3)]
+    res = rs.simulate(tr, _table(), "P2", **cfg)
+    a, b = res.log.to_rows()
+    assert b["t_first_step"] >= a["t_last_step"] - 1e-9     # b's adapter could not load until a's slot freed
+    assert b["adapter_wait"] > 0
 
 
 def test_base_capacity_matches_closed_form():
-    cfg = _cfg(steps=10)
-    cap = rs.base_capacity_rps(_table(), cfg, n=200)
-    assert cap == pytest.approx(8 / (10 * (10 + 2 * 8) / 1e3), rel=1e-9)
+    # rate_for_rho(rho=1) = max_bs / (steps * T_base(max_bs)); T_base(8) = 10 + 2*8 = 26 ms
+    assert rs.rate_for_rho(_table(), 1.0, steps=10, max_bs=8) == pytest.approx(8 / (10 * 26 / 1e3), rel=1e-9)
 
 
-def test_sweep_and_verdict_shapes():
-    cfg = _cfg(swap_ms=50.0, gpu_slots=8, text_encode_ms=2.0)
-    table = _table(0.1, 0.01)
-    summ, per_req, cap = rs.run_sweep(lambda rate: synth(250, rate, seed=0), table, cfg, [0.5, 0.9],
-                                      ["P1", "P2", "P3"])
-    assert len(summ) == 6 and len(per_req) == 6 * 250
-    low = {s["policy"]: s for s in summ if s["rho"] == 0.5}
-    assert low["P3"]["throughput_rps"] == pytest.approx(0.5 * cap, rel=0.25)
-    v = rs.k3_verdict(summ, rhos=(0.9,))
-    assert len(v) == 1 and set(v[0]) >= {"throughput_ratio", "p99_ratio", "passed"}
+def test_sweep_shapes():
+    cfg = _cfg(swap_ms=50.0, slots=8, text_ms=2.0)
+    summ, timelines = rs.sweep(_table(0.1, 0.01), policies=("P1", "P2", "P3"), rhos=(0.5, 0.9), n_requests=250,
+                               steps=4, seed=0, **cfg)
+    assert len(summ) == 6 and len(timelines) == 6 * 250
+    for s in summ:
+        assert {"policy", "rho", "throughput_rps", "p50_ms", "p90_ms", "p99_ms", "swaps"} <= set(s)
 
 
 def test_validate_against_own_output(tmp_path):
-    cfg = _cfg(text_encode_ms=2.0)
-    tr = synth(80, rate=5.0, seed=2)
-    reqs, _ = rs.simulate(tr, _table(0.1), cfg, "P2")
+    cfg = _cfg(text_ms=2.0)
+    tr = synth(80, rate=5.0, seed=2, steps=4)
+    res = rs.simulate(tr, _table(0.1), "P2", **cfg)
     p = tmp_path / "m.csv"
-    with open(p, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=["policy", "e2e"])
-        w.writeheader()
-        for r in reqs:
-            w.writerow(dict(policy="P2", e2e=r.t_done - r.arrival))
-    out = rs.validate(p, tr, _table(0.1), cfg, ["P2"])
-    assert out[0]["passed"] and out[0]["rel_err"] == pytest.approx(0.0, abs=1e-9)
+    res.write(p, tmp_path / "steps.csv", env={"x": "1"})
+    out = rs.validate(p, p, tol=0.10, policy="P2")
+    assert out["pass"] and out["p50_err"] == pytest.approx(0.0, abs=1e-9)
 
 
-def test_cli_synthetic_table(tmp_path):
+def test_cli_replay(tmp_path):
+    from bench.common import write_csv
+    prof = tmp_path / "prof.csv"
+    t = _table(0.1, 0.02)
+    rows = []
+    for bs in (1, 2, 4, 8):
+        rows.append(dict(model="toy", resolution=0, bs=bs, rows_per_req=1, kind="base", k=0, targets="base",
+                         rank=0, mode="eager", median_ms=t.T_base(bs), p90_ms=t.T_base(bs), mean_ms=t.T_base(bs),
+                         n=5, timer="cuda", compile_scope="none", first_call_s=0.0, n_patched=0))
+        rows.append(dict(rows[-1], kind="uniform", k=1, targets="all", rank=4,
+                         median_ms=t.T_mixed(bs, 1), p90_ms=t.T_mixed(bs, 1), mean_ms=t.T_mixed(bs, 1)))
+        for k in range(2, bs + 1):
+            rows.append(dict(rows[-1], kind="mixed", k=k, median_ms=t.T_mixed(bs, k), p90_ms=t.T_mixed(bs, k),
+                             mean_ms=t.T_mixed(bs, k)))
+    write_csv(prof, rows, {"timer": "cuda"})
     out = str(tmp_path / "k3")
-    summ = rs.main(["--synthetic-table", "20,3,0.1,0.02", "--model", "none", "--n", "150", "--rho", "0.5,0.9",
-                    "--policies", "P1,P2,P3", "--steps", "6", "--swap-ms", "30", "--out", out])
-    assert len(summ) == 6
-    assert (tmp_path / "k3_summary.csv").exists() and (tmp_path / "k3_requests.csv").exists()
+    rc = rs.main(["--profile", str(prof), "--model", "toy", "--n-requests", "150", "--rhos", "0.5,0.9",
+                  "--policies", "P1,P2,P3", "--steps", "6", "--swap-ms", "30", "--out", out])
+    assert rc == 0
+    assert (tmp_path / "k3_summary.csv").exists() and (tmp_path / "k3_timelines.csv").exists()
+
+
+def test_shared_prompt_cache_serves_every_adapter():
+    """Zero-cost multi-LoRA port: prompts shared across adapters are text-encoded once."""
+    cfg = _cfg(text_ms=5.0, text_per_prompt_ms=25.0)
+    tr = synth(200, rate=8.0, seed=1, n_prompts=5, steps=6)  # heavy prompt reuse, adapters mixed in
+    plain = rs.summarize(rs.simulate(tr, _table(0.1, 0.02), "P2", **cfg))
+    cache = TextEmbedCache(max_entries=64)
+    shared = rs.summarize(rs.simulate(tr, _table(0.1, 0.02), "P2", text_cache=cache, **cfg))
+    assert cache.stats()["hits"] > 0                        # the same prompt served many adapters
+    assert cache.stats()["entries"] <= 5 + 1               # one entry per prompt, not per adapter
+    assert shared["p50_ms"] < plain["p50_ms"]               # text encode charged only for cache misses

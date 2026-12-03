@@ -198,3 +198,8 @@ def synth_trace(n_requests: int, rate_rps: float, *, n_adapters: int = DEFAULT_N
         out.append(Request(id=i, t_arrive=float(t[i]), adapters=[f"ad_{int(j):04d}" for j in idx], scales=scales,
                            steps=steps, width=width, height=height, prompt_id=int(rng.integers(n_prompts))))
     return out
+
+
+def synth(n_requests: int, rate: float, **kw) -> list[Request]:
+    """Alias for synth_trace with the call-site keyword `rate` (for `rate_rps`)."""
+    return synth_trace(n_requests, rate, **kw)

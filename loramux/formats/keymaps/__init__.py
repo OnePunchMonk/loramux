@@ -20,3 +20,10 @@ def engine_out_features(model: nn.Module) -> dict[str, int]:
 
 __all__ = ["engine_linear_names", "engine_out_features", "make_flux2_keymap", "make_keymap",
            "make_qwen_image_keymap"]
+
+
+def get(name: str):
+    """Keymap module by model name ('qwen'/'qwen_image', 'klein'/'flux2_klein', 'flux2')."""
+    from . import flux2, flux2_klein, qwen_image
+    return {"qwen": qwen_image, "qwen_image": qwen_image,
+            "klein": flux2_klein, "flux2_klein": flux2_klein, "flux2": flux2}[name]

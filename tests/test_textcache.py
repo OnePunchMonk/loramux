@@ -81,3 +81,37 @@ def test_bypass_for_text_encoder_lora():
 def test_constructor_validates_limits():
     with pytest.raises(ValueError):
         TextEmbedCache(max_entries=0)
+
+
+def test_encode_cached_shares_one_entry_across_adapters():
+    from loramux.textcache import encode_cached
+    c = TextEmbedCache(max_entries=8)
+    calls = []
+
+    def enc(prompts):
+        calls.append(list(prompts))
+        return [torch.full((2, 4), float(len(calls))) for _ in prompts]
+
+    # the same prompt under two different adapters: one encode, one shared entry
+    keys = [("enc", "shared prompt"), ("enc", "shared prompt"), ("enc", "other")]
+    res, n = encode_cached(c, enc, keys)
+    assert n == 2 and calls == [["shared prompt", "other"]]
+    assert res[0] is res[1]
+    assert c.stats()["entries"] == 2 and c.stats()["misses"] == 2
+    res2, n2 = encode_cached(c, enc, keys)
+    assert n2 == 0 and calls[-1] == ["shared prompt", "other"]     # all hits, encode not called again
+    assert c.stats()["hits"] == 3
+
+
+def test_encode_cached_bypass_reencodes_and_never_stores():
+    from loramux.textcache import encode_cached
+    c = TextEmbedCache(max_entries=8)
+    enc = lambda prompts: [torch.zeros(2, 2) for _ in prompts]
+    keys = [("enc", "secret"), ("enc", "secret")]
+    res, n = encode_cached(c, enc, keys, bypass_fn=lambda k: k[1] == "secret")
+    assert n == 2                                  # bypassed keys always re-encode (text-encoder LoRA)
+    assert c.stats()["entries"] == 0               # and are never cached
+
+
+def test_nbytes_none_is_zero():
+    assert nbytes(None) == 0
