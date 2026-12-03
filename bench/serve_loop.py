@@ -47,6 +47,7 @@ from loramux.context import lora_batch
 from loramux.latency import AdapterSource, LatencyLog, RequestTimeline
 from loramux.metadata import build_meta
 from loramux.pool import composite_key
+from loramux.textcache import encode_cached
 
 POLICIES = ("mixed", "keyed")
 
@@ -466,7 +467,8 @@ class ServeLoop:
 
     def __init__(self, model: StepModel | None, pool, *, policy: str = "mixed", max_bs: int = 8,
                  clock=None, cost: CostModel | None = None, key_fn=default_key_fn, prompt_fn=None,
-                 shift: float | None = None, keep_latents: bool = True):
+                 shift: float | None = None, keep_latents: bool = True,
+                 text_cache=None, text_encoder_id: str = "default", cache_bypass_fn=None):
         if policy not in POLICIES:
             raise ValueError(f"policy must be one of {POLICIES}")
         self.model, self.pool, self.policy, self.max_bs = model, pool, policy, max_bs
@@ -474,6 +476,12 @@ class ServeLoop:
         self.cost = cost if cost is not None else CostModel()
         self.key_fn = key_fn
         self.prompt_fn = prompt_fn or (lambda r: f"prompt {r.prompt_id}")
+        # Shared prompt-embedding cache (zero-cost multi-LoRA port): the text encoder carries no adapter
+        # weight, so its output is cached per prompt and shared by every adapter in the batch. The cache key
+        # never includes the adapter; cache_bypass_fn(key) marks adapters that DO adapt the text encoder.
+        self.text_cache = text_cache
+        self.text_encoder_id = text_encoder_id
+        self.cache_bypass_fn = cache_bypass_fn
         self.shift = shift if shift is not None else getattr(model, "shift", 1.0)
         self.keep_latents = keep_latents
         self.merged = None          # keyed: (key, scale) currently merged into the base weights
@@ -483,6 +491,23 @@ class ServeLoop:
         self._load_free = 0.0       # virtual: when the single load stream is next idle (loads queue, as in the pool)
 
     # ---- compute hooks (no-ops without a model)
+
+    def _encode_new(self, new: list[_Live]):
+        """(cost_s, fn) for encoding the new arrivals' prompts. With a text_cache, only prompts missing from
+        the cache are encoded — one shared entry per prompt serves every adapter (zero-cost multi-LoRA port)."""
+        prompts = [self.prompt_fn(r.req) for r in new]
+        if self.text_cache is None:
+            return self.cost.text(len(prompts)), (
+                lambda: self.model.encode_text(prompts) if self.model is not None else None)
+        keys = [(self.text_encoder_id, p) for p in prompts]
+        bypass = self.cache_bypass_fn
+        if self.model is None:
+            # simulator: no tensors to compute, but the cache bookkeeping (and its stats) still run
+            _, n_enc = encode_cached(self.text_cache, lambda ps: [None] * len(ps), keys, bypass_fn=bypass)
+            return self.cost.text(n_enc), (lambda: None)
+        n_enc = sum(1 for k in keys if (bypass is not None and bypass(k)) or not self.text_cache.contains(k))
+        encode_fn = lambda ps: self.model.encode_text(ps)
+        return self.cost.text(n_enc), lambda: encode_cached(self.text_cache, encode_fn, keys, bypass_fn=bypass)[0]
 
     def _timed(self, cost_s: float, fn):
         t0 = self.clock.now()
@@ -648,8 +673,7 @@ class ServeLoop:
                 if new:
                     for r in new:
                         self._issue(r)
-                    embeds, _ = self._timed(self.cost.text(len(new)),
-                                            lambda new=new: self.model.encode_text([self.prompt_fn(r.req) for r in new]))
+                    embeds, _ = self._timed(*self._encode_new(new))
                     t_text = self.clock.now()
                     for i, r in enumerate(new):
                         r.t_text = t_text

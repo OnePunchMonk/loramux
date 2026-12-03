@@ -98,8 +98,7 @@ def profile_target(target: StepTarget, *, resolution: int = 0, batch_sizes=BATCH
         row = {"model": target.name, "resolution": resolution, "bs": bs, "rows_per_req": rows_per_req, "kind": kind,
                "k": k, "targets": targets, "rank": 0 if kind == "base" else rank, "mode": mode,
                "median_ms": s["median"], "p90_ms": s["p90"], "mean_ms": s["mean"], "n": s["n"], "timer": timer,
-               "compile_scope": scope, "first_call_s": round(compile_s, 3), "n_patched": n_patched,
-               "peak_allocated_bytes": torch.cuda.max_memory_allocated() if str(target.device).startswith("cuda") else None}
+               "compile_scope": scope, "first_call_s": round(compile_s, 3), "n_patched": n_patched}
         rows.append(row)
         if on_row:
             on_row(row)

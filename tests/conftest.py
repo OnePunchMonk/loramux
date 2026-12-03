@@ -12,19 +12,26 @@ import sys
 import pytest
 import torch
 
-if not torch.cuda.is_available() and "triton" not in sys.modules:
+try:
+    import triton as _triton  # noqa: F401
+    _HAS_TRITON = True
+except ImportError:
+    _HAS_TRITON = False
+
+if not torch.cuda.is_available() and _HAS_TRITON and "triton" not in sys.modules:
     os.environ.setdefault("TRITON_INTERPRET", "1")
 
 
 def _interpreting() -> bool:
-    return os.environ.get("TRITON_INTERPRET", "0") not in ("", "0")
+    return _HAS_TRITON and os.environ.get("TRITON_INTERPRET", "0") not in ("", "0")
 
 
 def pytest_collection_modifyitems(config, items):
     skip_gpu = pytest.mark.skip(reason="no CUDA")
     skip_interp = pytest.mark.skip(reason="needs TRITON_INTERPRET=1 (set automatically on CPU-only hosts)")
+    skip_no_triton = pytest.mark.skip(reason="triton is not installed on this host")
     for it in items:
         if "gpu" in it.keywords and not torch.cuda.is_available():
             it.add_marker(skip_gpu)
         if "interp" in it.keywords and not _interpreting():
-            it.add_marker(skip_interp)
+            it.add_marker(skip_interp if _HAS_TRITON else skip_no_triton)
