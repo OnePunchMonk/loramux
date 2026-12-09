@@ -26,6 +26,8 @@ The kernel idea already exists for LLMs (Punica, S-LoRA, vLLM's Triton LoRA ops)
 
 ## Diagrams
 
+The diagram index at [`docs/README.md`](docs/README.md) maps each view to the relevant modules and calls out the design-only boundaries.
+
 ### System view
 
 ![HLD](docs/hld.png)
